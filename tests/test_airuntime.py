@@ -149,6 +149,37 @@ class RuntimeTests(unittest.TestCase):
             _, turn = self.saved(self.ask("2026年各经营单元收入", ["sales_ledger"]))
             self.assertEqual(turn["answer"]["execution"]["repairs"], 1)
 
+    def test_complete_sales_cohort_and_per_unit_customer_count(self):
+        unit_income = """SELECT business_unit AS 经营单元, ROUND(SUM(recognized_revenue),2) AS 收入_万元
+            FROM sales_ledger WHERE fiscal_year=2026 GROUP BY business_unit ORDER BY 收入_万元 DESC"""
+        customers = """SELECT business_unit AS 经营单元, COUNT(DISTINCT end_customer) AS 客户数
+            FROM sales_ledger WHERE fiscal_year=2026 GROUP BY business_unit ORDER BY business_unit"""
+        for question, wrong, correct in (
+            ("2026年各经营单元收入", unit_income + " LIMIT 1", unit_income),
+            (
+                "2026年各经营单元的客户分别有多少个？",
+                "SELECT COUNT(DISTINCT end_customer) AS 客户数 FROM sales_ledger WHERE fiscal_year=2026",
+                customers,
+            ),
+        ):
+            with (
+                self.subTest(question=question),
+                patch(
+                    "backend.models.completion",
+                    side_effect=[
+                        (json.dumps({"sql": s, "logic": "按单元统计"}), 1)
+                        for s in (wrong, correct)
+                    ]
+                    + [('{"findings":[1]}', 1)],
+                ),
+            ):
+                _, t = self.saved(self.ask(question, ["sales_ledger"]))
+                self.assertEqual(t["answer"]["execution"]["repairs"], 1)
+                with database(readonly=True) as db:
+                    self.assertEqual(
+                        t["answer"]["rows"], [list(r) for r in db.execute(correct)]
+                    )
+
     def test_average_phrasings_and_false_unit_labels(self):
         with patch(
             "backend.models.completion",

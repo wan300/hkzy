@@ -600,7 +600,8 @@ def full_unit_comparison(question):
         r"20\d{2}年?|今年|去年|本年|年度|各个?|不同|所有|全部|每个|逐个|经营单元|单元|"
         r"商业目标|年度目标|总目标|目标缺口|目标|缺口|已计收收入|收入|商业完成率|完成率|达成率|"
         r"从高到低|从低到高|升序|降序|排序|排列|排名|逐一|比较|对比|分别|列出|"
-        r"合同金额|销售额|回款|应收|销量|台套数|请问|查询|查看|是多少|多少|怎样|如何|[按的请及与和是、，,？?。\s]",
+        r"全公司|合同金额|销售额|回款|应收|销量|台套数|客户数|客户|统计|情况|分别有|有多少个|"
+        r"给我|查一下|请问|查询|查看|是多少|多少|怎样|如何|[按的请及与和是、，,？?。\s]",
         "",
         question,
     )
@@ -614,8 +615,16 @@ def validate_result(question, schema, cols, rows, tables, referenced_units, year
         re.search(r"(?:各个?|所有|全部|每个|不同|按|逐个)(?:经营)?单元", question)
     )
     count_units = re.search(
-        r"(?:多少个|几个|多少家)(?:经营)?单元|单元(?:个数|数量)|(?:有|共计?|共有)(?:多少|几)(?:个|家)(?:呢|吗)?[？?。\s]*$",
-        question,
+        r"(?:多少个|几个|多少家)(?:经营)?单元|单元(?:个数|数量)", question
+    ) or (
+        re.search(r"(?:经营)?单元(?:当中|之中|中|里面|里)", question)
+        and re.search(
+            r"的(?:一共|共有|有)?(?:多少|几)(?:个|家)(?:呢|吗)?[？?。\s]*$", question
+        )
+        and not re.search(
+            r"(?:客户|合同|项目|产品线|型号|行业)(?:数|数量|分别|各|一共|共有|有|的|\s)*(?:多少|几)",
+            question,
+        )
     )
     combined = (
         company_attainment(question)
@@ -633,23 +642,34 @@ def validate_result(question, schema, cols, rows, tables, referenced_units, year
         units = [r[unit_index] for r in rows]
         # Synthetic labels (e.g. a product line aliased as a business unit)
         # must not pass a column-name check. Source views can have distinct cohorts.
+        complete_year = (
+            full_unit_comparison(question)
+            and len(set(re.findall(YEAR_PATTERN, question))) <= 1
+        )
+        unit_tables = [table for table in tables if "business_unit" in schema[table]]
+        annual_cohort = (
+            complete_year
+            and unit_tables
+            and all("fiscal_year" in schema[t] for t in unit_tables)
+        )
+        known = set()
         with database(readonly=True) as db:
-            known = {
-                record[0]
-                for table in tables
-                if "business_unit" in schema[table]
-                for record in db.execute(f"SELECT DISTINCT business_unit FROM {table}")
-            }
+            for table in unit_tables:
+                sql = f"SELECT DISTINCT business_unit FROM {table}"
+                records = (
+                    db.execute(sql + " WHERE fiscal_year=?", (year,))
+                    if annual_cohort
+                    else db.execute(sql)
+                )
+                known.update(record[0] for record in records)
         if any(
             not isinstance(u, str) or not u.strip() or u not in known for u in units
         ):
             raise ValueError("结果包含台账中不存在的经营单元，请按真实单元重新查询。")
-        if (
-            full_unit_comparison(question)
-            and len(set(units)) != len(units)
-            and len(set(re.findall(YEAR_PATTERN, question))) <= 1
-        ):
+        if complete_year and len(set(units)) != len(units):
             raise ValueError("请按经营单元汇总，每个单元只返回一行。")
+        if annual_cohort and set(units) != known:
+            raise ValueError("结果缺少所选年度的经营单元，请返回全部单元。")
     if (
         annual_source_sql(schema)
         and by_unit
