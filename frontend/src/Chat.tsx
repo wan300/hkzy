@@ -871,6 +871,11 @@ export default function Chat() {
                   {!!steps.length && (
                     <Analysis steps={steps} execution={failure.execution} />
                   )}
+                  {failure.interrupted && (
+                    <button onClick={failure.interrupted.retry}>
+                      重试原请求
+                    </button>
+                  )}
                   {!!failure.source?.length && (
                     <button
                       onClick={() => {

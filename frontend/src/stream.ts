@@ -12,7 +12,10 @@ export async function streamQuestion(
   })
   if (!r.ok || !r.body) {
     const p = await r.json().catch(() => ({}))
-    throw Error(typeof p.detail === 'string' ? p.detail : '问题或数据源无效。')
+    throw Object.assign(
+      Error(typeof p.detail === 'string' ? p.detail : '问题或数据源无效。'),
+      { retrySameRequest: r.status >= 500 },
+    )
   }
   const reader = r.body.getReader(),
     decoder = new TextDecoder()
@@ -51,5 +54,7 @@ export async function streamQuestion(
   } finally {
     reader.releaseLock()
   }
-  throw Error('连接已中断，请重新加载会话确认查询状态。')
+  throw Object.assign(Error('连接已中断，可重新发送以获取本次查询结果。'), {
+    retrySameRequest: true,
+  })
 }

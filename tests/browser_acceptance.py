@@ -386,9 +386,8 @@ class BrowserAcceptance(unittest.TestCase):
         self.button("发送").click()
         self.title("停止生成").click()
         expect(draft).to_have_value("2026年销售明细")
-        expect(
-            self.page.get_by_text("连接中断，请在历史中确认查询状态")
-        ).to_be_visible()
+        expect(self.button("重试原请求")).to_be_visible()
+        expect(self.page.locator("article[role=alert]")).to_contain_text("连接中断")
 
     def test_04_text_and_unit_dashboard(self):
         p = self.page
@@ -580,6 +579,40 @@ class BrowserAcceptance(unittest.TestCase):
         expect(self.dialog().locator("h3")).to_have_count(20)
         self.button("加载更早对话").click()
         expect(self.dialog().locator("h3")).to_have_count(21)
+
+    def test_09_retry_interrupted_local_branch_preserves_request(self):
+        self.ask("你好")
+        self.ask("谢谢")
+        requests = []
+
+        def interrupt(route):
+            requests.append(route.request.post_data_json)
+            if len(requests) == 1:
+                route.fulfill(
+                    content_type="text/event-stream",
+                    body='event: error\ndata: {"message":"请重试","local":true}\n\n',
+                )
+            elif len(requests) == 2:
+                result = route.fetch()
+                self.assertIn("event: result", result.text())
+                route.fulfill(content_type="text/event-stream", body="")
+            else:
+                route.continue_()
+
+        self.page.route("**/api/ask", interrupt)
+        self.title("编辑").first.click()
+        self.page.locator(".editor textarea").fill("你好呀")
+        self.button("从此轮新建分支").click()
+        self.button("本轮使用本地引擎重试").click()
+        self.button("重试原请求").click()
+        expect(self.page.locator(".user-bubble")).to_have_count(1)
+        expect(self.page.locator(".user-bubble")).to_have_text("你好呀")
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[1], requests[2])
+        self.assertTrue(requests[2]["branch"])
+        self.assertTrue(requests[2]["local"])
+        self.assertTrue(requests[2]["turn_id"])
+        self.assertEqual(requests[2]["version"], 1)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,5 @@
 """Regression checks for reviewed service boundaries and historical data."""
 
-import asyncio
 import json
 import os
 import tempfile
@@ -13,7 +12,6 @@ import httpx
 from fastapi.testclient import TestClient
 
 from backend import models
-from backend.chat import online_plan
 from backend.db import SOURCES, database, initialize
 from backend.main import app
 from backend.planner import year_for
@@ -91,27 +89,35 @@ class SiteReview(unittest.TestCase):
             check_values("yoy", "产品线收入同比", answer, goals, products)
 
     def test_fixed_rollup_stays_bound_to_requested_year(self):
-        async def plan(raw):
-            import json
-
-            with patch.object(
-                models, "completion", new=AsyncMock(return_value=(json.dumps(raw), 1))
-            ):
-                p, _ = await online_plan(
-                    ("base", "model", "key"),
-                    {"report_units": []},
-                    "2026年全公司商业目标与完成率",
-                    [],
-                    "",
-                    {},
+        with (
+            patch(
+                "backend.chat.models.active",
+                side_effect=AssertionError("固定年度汇总无需加载在线密钥"),
+            ),
+            patch.object(models, "completion", new_callable=AsyncMock) as gateway,
+        ):
+            for year in (2025, 2026):
+                with database() as db:
+                    db.execute(
+                        "INSERT INTO qa_examples VALUES(?,?,?,?,?)",
+                        (
+                            f"请给我{year}年全公司商业目标与完成率",
+                            "SELECT SUM(recognized_revenue) FROM report_units",
+                            "仅汇总收入",
+                            '["report_units"]',
+                            year,
+                        ),
+                    )
+                response = self.ask(
+                    f"请给我{year}年全公司商业目标与完成率", sources=["report_units"]
                 )
-                return p
-
-        answer = {"sql": "SELECT 2025 AS 年度", "logic": "汇总年度"}
-        p = asyncio.run(plan(answer))
-        self.assertEqual(execute(p.sql, ["report_units"])[2][0][0], 2026)
-        with self.assertRaises(ValueError):
-            asyncio.run(plan(answer | {"custom_sql": True}))
+                sid = json.loads(response.strip().splitlines()[-1][6:])["session_id"]
+                answer = self.client.get("/api/sessions/" + sid).json()["turns"][0][
+                    "answer"
+                ]
+                self.assertEqual(answer["rows"][0][0], year)
+                self.assertEqual(answer["execution"]["plan_source"], "本地规则")
+            gateway.assert_not_awaited()
 
     def test_budget_counts_numeric_results_and_limits_page_parameters(self):
         with (

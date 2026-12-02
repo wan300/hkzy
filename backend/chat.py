@@ -1,21 +1,16 @@
 import asyncio
-import hashlib
-import json
 import re
 import sqlite3
 import time
-from dataclasses import asdict
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, StringConstraints
 
 from . import models
 from .access import current
+from .airuntime import QueryResult, QuestionRun, event, plan_query, question_run
 from .analysis_plan import (
-    LocalPlanLimit,
-    customer_ranking,
     describe_period,
     exclusion_filters,
     extended_plan,
@@ -23,7 +18,6 @@ from .analysis_plan import (
     selected_units,
 )
 from .attainment import UNIT_LOGIC, metric_name, unit_report
-from .capacity import reserve_capacity
 from .conversation import conversation_reply
 from .db import (
     INDUSTRIES,
@@ -37,62 +31,29 @@ from .db import (
     uid,
 )
 from .goal_metrics import (
-    RULES,
-    annual_bridge_sql,
     annual_source_sql,
     company_attainment,
-    company_total_sql,
     goal_findings,
     ranked_units,
-    single_unit_diagnosis,
-    validate_goal_metrics,
 )
-from .planner import MissingSource, Plan, local_plan, year_for
+from .model_analysis import explain_results
+from .planner import MissingSource, local_plan, year_for
 from .platform import get_session
-from .query import catalog, execute, presentation, summarize
+from .query import catalog, presentation, summarize
 from .snapshots import read_snapshot
 
 router = APIRouter(prefix="/api")
 STEPS = ["选择数据表与数据时效", "推理逻辑", "执行取数 SQL", "展示取数结果", "执行结束"]
-Question = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)
-]
 
 
-class Ask(BaseModel):
-    question: Question
-    sources: list[str] = Field(default_factory=list, max_length=8)
-    session_id: str | None = None
-    turn_id: str | None = None
-    version: int | None = None
-    branch: bool | None = None
-    local: bool = False
-    request_id: str | None = Field(None, max_length=80)
-
-
-def persist(ask, answer):
+def persist(run, answer):
+    ask = run.ask
     stamp = answer["created_at"]
     snapshot = dumps({"snapshot_version": 1, **answer})
     if len(snapshot.encode("utf-8")) > 12_000_000:
         raise ValueError("答案快照过大，请缩小查询范围。")
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        if ask.request_id:
-            request_hash = hashlib.sha256(
-                ask.model_dump_json(exclude={"request_id"}).encode()
-            ).hexdigest()
-            state = db.execute(
-                "SELECT session_id,canceled,request_hash FROM qa_requests WHERE id=? AND owner=?",
-                (ask.request_id, current.get().name),
-            ).fetchone()
-            if state:
-                if state["canceled"]:
-                    raise ValueError("已停止生成。")
-                if state["session_id"]:
-                    if state["request_hash"] != request_hash:
-                        raise ValueError("请求标识已使用，请重新发送。")
-                    get_session(db, state["session_id"])
-                    return state["session_id"]
         sid = ask.session_id or uid()
         if ask.session_id:
             get_session(db, sid)
@@ -166,11 +127,7 @@ def persist(ask, answer):
             "INSERT OR REPLACE INTO qa_scopes VALUES(?,?)", (sid, dumps(ask.sources))
         )
         db.execute("UPDATE qa_sessions SET updated_at=? WHERE id=?", (stamp, sid))
-        if ask.request_id:
-            db.execute(
-                "INSERT OR REPLACE INTO qa_requests(id,session_id,canceled,request_hash,owner) VALUES(?,?,0,?,?)",
-                (ask.request_id, sid, request_hash, current.get().name),
-            )
+        run.finish(db, sid)
         if answer.get("kind") == "query":
             normalized = question_key(answer.get("effective_question", ask.question))
             db.execute(
@@ -186,195 +143,12 @@ def persist(ask, answer):
     return sid
 
 
-def event(name, data):
-    return "event: " + name + "\ndata: " + dumps(data) + "\n\n"
-
-
-async def online_plan(credentials, schema, question, context, repair, call):
-    instruction = (
-        """你是销售经营分析师。只调用下列 SQLite 数据源，只生成单条只读查询。金额单位万元。
-完成率=已计收收入/年度商业目标。同比分母为上年，环比分母为上一期。先按经营单元和年度聚合收入再关联目标。
-返回 JSON 对象，键 sql、logic（简短的业务计算说明）。SQL 使用清楚的中文列别名。
-logic 只说明本题使用的指标、期间和分组。系统统一限制展示行数，不添加展示用 LIMIT；保留用户要求的 Top N。
-经营单元年度达成比较必须列出同一粒度的商业目标、已计收收入、目标缺口和商业完成率。
-明确询问同比变化率或增幅时，用同维度相邻两年的数值在 SQL 中计算 (本期-上期)*100/NULLIF(上期,0)，表格返回本期、上期和同比_pct，缺少上期时留空。
-相对年度以本次数据源的最新业务年度为准。previous 仅供解析追问；每次重新按选定数据源查询。"""
-        + RULES
-    )
-    basis = await asyncio.to_thread(year_for, "", schema)
-    instruction += f" 当前数据基准年度为 {basis}。"
-    annual = annual_source_sql(schema)
-    if "产品线" in question:
-        instruction += (
-            " 若按产品线问目标而没有产品线目标，请注明各产品线对单元目标的贡献。"
-        )
-    bridge = annual and single_unit_diagnosis(question)
-    rollup = annual and company_attainment(question)
-    product_yoy = (
-        "产品线" in question
-        and "同比" in question
-        and "收入" in question
-        and not re.search(
-            "季度|月|半年|截至|截止|完成率|环比|目标|排名|排序|超过|低于|高于|前[0-9]|近[三四五]|逐年",
-            question,
-        )
-        and any(
-            t in schema for t in ("sales_ledger", "report_products", "report_solution")
-        )
-    )
-    if bridge:
-        instruction += " 本题由后端执行年度缺口同比复算，你仅生成选择所问单元和本期年度的 SQL，必须输出中文列 经营单元、年度。previous 中 referenced_units 是已按上轮完整结果解析的单元，必须选择这些单元。"
-    elif rollup:
-        instruction += " 本题由后端按选定年度汇总全部经营单元。你只需从授权的目标或达成数据源选择所问年度，输出列 年度。"
-    elif product_yoy:
-        instruction += " 本题由后端按产品线配对本年与上年。你的 sql 只返回符合问题筛选条件的销售明细行：原列 fiscal_year,product_line,recognized_revenue，不加年份过滤、不聚合、不排序、不限制行数；只选一个覆盖所问口径的销售数据源。"
-    if bridge or rollup or product_yoy:
-        instruction += " 若额外筛选不能用所述口径回答，请明确返回 unsupported:true。"
-    content, usage = await models.completion(
-        *credentials,
-        [
-            {"role": "system", "content": instruction + dumps(schema)},
-            {
-                "role": "user",
-                "content": dumps(
-                    {"question": question, "previous": context, "correction": repair}
-                ),
-            },
-        ],
-        1800,
-        call=call,
-    )
-    call["tokens"] = usage
-    try:
-        raw = json.loads(
-            content.removeprefix("```json")
-            .removeprefix("```")
-            .removesuffix("```")
-            .strip()
-        )
-        if isinstance(raw, dict) and (
-            raw.get("unsupported") is True
-            or raw.get("custom_sql") is True
-            and (bridge or rollup or product_yoy)
-        ):
-            raise ValueError("请按固定口径重新生成查询。")
-        if not isinstance(raw["sql"], str) or not isinstance(raw["logic"], str):
-            raise TypeError("sql and logic must be strings")
-        if bridge:
-            year = await asyncio.to_thread(year_for, question, schema)
-            units = selected_units(question) or next(
-                (
-                    item["referenced_units"]
-                    for item in reversed(context)
-                    if item.get("referenced_units")
-                ),
-                [],
-            )
-            selection = raw["sql"].strip().removesuffix(";")
-            if units:
-                literals = ",".join("'" + u.replace("'", "''") + "'" for u in units)
-                selection = f"SELECT business_unit AS 经营单元,fiscal_year AS 年度 FROM ({annual}) WHERE fiscal_year={year} AND business_unit IN ({literals})"
-            else:
-                selection = f"SELECT 经营单元,年度 FROM ({selection}) WHERE 年度={year}"
-            return Plan(
-                annual_bridge_sql(selection, annual),
-                "选定经营单元和本期年度，比较相邻年度商业目标与已计收收入，将缺口变化分解为目标变动和收入变动。",
-            ), usage
-        if rollup:
-            return Plan(
-                company_total_sql(
-                    f"SELECT {await asyncio.to_thread(year_for, question, schema)} AS 年度",
-                    annual,
-                ),
-                "同年度各单元的收入和商业目标分别汇总，按总收入除以总目标计算整体完成率。金额直接使用台账万元。",
-            ), usage
-        if product_yoy:
-            year = await asyncio.to_thread(year_for, question, schema)
-            selection = raw["sql"].strip().removesuffix(";")
-            query = f"""WITH selected AS ({selection}), totals AS (
-              SELECT product_line AS 产品线,
-                 ROUND(SUM(CASE WHEN fiscal_year={year} THEN recognized_revenue END),2) AS 本期收入_万元,
-                 ROUND(SUM(CASE WHEN fiscal_year={year - 1} THEN recognized_revenue END),2) AS 上期收入_万元
-              FROM selected WHERE fiscal_year IN ({year},{year - 1}) GROUP BY product_line)
-              SELECT *,ROUND((本期收入_万元-上期收入_万元)*100.0/NULLIF(上期收入_万元,0),2) AS 同比_pct
-              FROM totals ORDER BY 产品线"""
-            return Plan(
-                query,
-                f"按产品线分别汇总 {year - 1} 和 {year} 年收入，再以上年收入为分母计算同比。",
-            ), usage
-        return Plan(raw["sql"], raw["logic"]), usage
-    except (KeyError, ValueError, TypeError) as exc:
-        raise ValueError("模型未返回有效的 SQL 和业务说明。") from exc
-
-
-async def explain_results(
-    credentials, question, columns, rows, stats, logic, schema, call
-):
-    instruction = (
-        "根据已执行的查询结果，用中文概括最重要的经营发现。金额单位万元，占比和完成率为百分数。"
-        "仅引用提供的数据、统计和业务口径，样例行不代表完整结果。返回 JSON 对象，"
-        "findings 是 1 至 3 条互不重复的经营结论。金额用千分位和两位小数，百分比保留两位小数。"
-        "追问由系统按所选数据源字段生成。只解释本题，不输出推荐问题或无关维度。"
-        "严格区分描述、同比变化与业务因果。缺少成因证据时指出仍需哪些记录；"
-        "仅用所给样本和统计支持的事实，勿把分组平均率当整体完成率。" + RULES
-    )
-    content, usage = await models.completion(
-        *credentials,
-        [
-            {"role": "system", "content": instruction},
-            {
-                "role": "user",
-                "content": dumps(
-                    {
-                        "question": question,
-                        "logic": logic,
-                        "selected_fields": schema,
-                        "columns": columns,
-                        "sample_rows": rows
-                        if len(rows) <= 30
-                        else rows[:15] + rows[-15:],
-                        "row_count": len(rows),
-                        "statistics": [
-                            s
-                            if s["additive"]
-                            else {
-                                k: v for k, v in s.items() if k not in ("mean", "total")
-                            }
-                            for s in stats
-                        ],
-                    }
-                ),
-            },
-        ],
-        900,
-        call=call,
-    )
-    call["tokens"] = usage
-    try:
-        result = json.loads(
-            content.removeprefix("```json")
-            .removeprefix("```")
-            .removesuffix("```")
-            .strip()
-        )
-        findings = result["findings"]
-        if not isinstance(findings, list) or not 1 <= len(findings) <= 4:
-            raise ValueError()
-        if not all(
-            isinstance(s, str) and s.strip() and len(s) <= 800 for s in findings
-        ):
-            raise ValueError()
-        return list(dict.fromkeys(findings))[:3], usage
-    except (KeyError, ValueError, TypeError) as exc:
-        raise ValueError("模型摘要格式无效。") from exc
-
-
 @router.post("/requests/{rid}/stop")
 def stop(rid: str):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute(
-            "INSERT OR IGNORE INTO qa_requests(id,session_id,canceled,owner) VALUES(?,NULL,1,?)",
+            "INSERT INTO qa_requests(id,session_id,canceled,owner) VALUES(?,NULL,1,?) ON CONFLICT(owner,id) DO UPDATE SET canceled=1 WHERE session_id IS NULL",
             (rid, current.get().name),
         )
         return {
@@ -383,57 +157,6 @@ def stop(rid: str):
                 (rid, current.get().name),
             ).fetchone()[0]
         }
-
-
-def validate_online_result(question, schema, cols, rows, tables, referenced_units):
-    normalized = [metric_name(c) for c in cols]
-    validate_goal_metrics(normalized, rows, tables)
-    if (
-        annual_source_sql(schema)
-        and re.search("各经营单元|所有经营单元", question)
-        and re.search("完成率|达成率", question)
-        and "经营单元" in normalized
-        and not re.search("商解|保底|产品|月|季度", question)
-        and not {
-            "商业目标_万元",
-            "已计收收入_万元",
-            "商业完成率_pct",
-        }.issubset(normalized)
-    ):
-        raise ValueError(
-            "请返回各经营单元的年度商业目标、已计收收入、目标缺口和商业完成率，以便核对。"
-        )
-    if (
-        rows
-        and re.search(
-            "同比(?:变化率|增幅|增长率|降幅|百分比|增速)",
-            question,
-        )
-        and not any(
-            re.search(
-                "同比|增长率|变化率|增幅|降幅|增速|yoy",
-                c,
-                re.IGNORECASE,
-            )
-            for c in cols
-        )
-    ):
-        raise ValueError(
-            "请在结果表中返回用户要求的同比百分比列，并同时返回本期与上期收入。"
-        )
-    if (
-        referenced_units
-        and single_unit_diagnosis(question)
-        and (
-            "经营单元" not in cols
-            or {r[cols.index("经营单元")] for r in rows} != set(referenced_units)
-        )
-    ):
-        raise ValueError(
-            "上轮完整数据中符合排名条件的单元为"
-            + "、".join(referenced_units)
-            + "，请仅查询这些单元。"
-        )
 
 
 def verified_findings(question, effective, cols, rows, tables, report):
@@ -495,8 +218,28 @@ def result_criteria(
     }
 
 
-@router.post("/ask", dependencies=[Depends(reserve_capacity)])
-def ask(req: Ask):
+def event_stream(events):
+    return StreamingResponse(
+        events,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def replay(run):
+    try:
+        while (sid := await asyncio.to_thread(run.result)) is None:
+            await asyncio.sleep(0.25)
+        yield event("result", {"session_id": sid})
+    except HTTPException as exc:
+        yield event("error", {"message": exc.detail})
+
+
+@router.post("/ask")
+def ask(run: Annotated[QuestionRun, Depends(question_run)]):
+    if not run.executing:
+        return event_stream(replay(run))
+    req = run.ask
     scope = list(dict.fromkeys(req.sources))
     if not set(scope) <= SOURCES.keys():
         raise HTTPException(422, "无效数据源。")
@@ -588,11 +331,13 @@ def ask(req: Ask):
             raise HTTPException(
                 422, "查询经营数据需要至少一个数据源，请在上方选择相关台账或报表。"
             )
-        model, credentials = (
-            ("问数助手", None)
-            if reply
-            else models.active(db, cfg["model"] and not req.local)
-        )
+        if reply:
+            model, credentials = "问数助手", None
+        elif company_attainment(effective) and annual_source_sql(scope):
+            example = None
+            model, credentials = models.LOCAL, None
+        else:
+            model, credentials = models.active(db, cfg["model"] and not req.local)
 
     async def generate():
         start = time.perf_counter()
@@ -639,7 +384,7 @@ def ask(req: Ask):
                         if re.search("最高|最多", req.question)
                         else "哪个最低"
                     )
-                sid = await asyncio.to_thread(persist, req, answer)
+                sid = await asyncio.to_thread(persist, run, answer)
                 yield event("result", {"session_id": sid})
                 return
             yield step(i, "running", "读取已选数据源和字段信息…")
@@ -648,116 +393,33 @@ def ask(req: Ask):
             yield step(i, "done", "可用数据源：" + "、".join(SOURCES[s] for s in scope))
             i = 1
             yield step(i, "running", "正在核对问题、业务规则和已核准的查询…")
-            repair = ""
-            selection, excluded = exclusion_filters(effective)
-            ranking = customer_ranking(effective)
-            constrained = bool(excluded or ranking)
-            for attempt in range(2):
-                call = None
-                try:
-                    fixed = None
-                    if constrained or (not reply and not example):
-                        try:
-                            fixed = extended_plan(
-                                effective,
-                                schema,
-                                interpreted_year,
-                                filters=(selection, excluded),
-                                ranking=ranking,
-                            )
-                        except LocalPlanLimit:
-                            if constrained or not credentials:
-                                raise
-                    if example:
-                        execution["plan_source"] = "已核准 SQL"
-                        plan = Plan(example["sql"], example["logic"])
-                    elif fixed:
-                        execution["plan_source"] = "本地规则"
-                        plan = fixed
-                    elif isinstance(reply, Plan):
-                        execution["plan_source"] = "对话规则"
-                        plan = reply
-                    elif credentials:
-                        execution["plan_source"] = "在线模型"
-                        execution["repairs"] = attempt
-                        call = {"stage": "sql", "status": "error"}
-                        calls.append(call)
-                        plan, _ = await online_plan(
-                            credentials, schema, effective, context, repair, call
-                        )
-                    else:
-                        execution["plan_source"] = "本地规则"
-                        plan = await asyncio.to_thread(local_plan, effective, schema)
-                    if call is not None and not re.search(
-                        "产品|商解|商业解决方案", req.question
-                    ):
-                        clauses = re.split(r"[。；;]", plan.logic)
-                        relevant = [
-                            s.strip()
-                            for s in clauses
-                            if s.strip()
-                            and not re.search("产品线.{0,6}目标|按产品线拆分", s)
-                        ]
-                        if len(relevant) < len([s for s in clauses if s.strip()]):
-                            plan.logic = (
-                                "。".join(relevant or ["按本题所选范围执行取数 SQL"])
-                                + "。"
-                            )
-                    # Some gateways append the old display cap even when the user asked for all records.
-                    if call is not None and not re.search(
-                        r"前\s*500|top\s*500|500\s*(?:条|个|名)",
-                        effective,
-                        re.IGNORECASE,
-                    ):
-                        plan.sql = re.sub(
-                            r"\s+LIMIT\s+500\s*;?\s*$",
-                            "",
-                            plan.sql,
-                            flags=re.IGNORECASE,
-                        )
-                    yield step(1, "done", plan.logic)
-                    requirements = fixed.requirements if fixed else plan.requirements
-                    if requirements:
-                        execution["requirements"] = asdict(requirements)
-                    i = 2
-                    yield step(i, "running", plan.sql)
-                    started_query = time.perf_counter()
-                    try:
-                        sql, cols, rows, tables = await asyncio.to_thread(
-                            execute, plan.sql, scope, True, True
-                        )
-                        if example and constrained and fixed and plan.sql != fixed.sql:
-                            _, reference_cols, expected, _ = await asyncio.to_thread(
-                                execute, fixed.sql, scope, True, True
-                            )
-                            if len(cols) != len(reference_cols) or rows != expected:
-                                raise ValueError(
-                                    "核准 SQL 的结果与本题筛选或排名口径不符，请重新校对。"
-                                )
-                        if requirements:
-                            requirements.validate(cols, rows)
-                    finally:
-                        execution["query_ms"] += round(
-                            (time.perf_counter() - started_query) * 1000
-                        )
-                    if credentials and not fixed:
-                        validate_online_result(
-                            req.question, schema, cols, rows, tables, referenced_units
-                        )
-                    if call is not None:
-                        call["status"] = "ok"
-                    break
-                except (sqlite3.Error, ValueError) as exc:
-                    if (
-                        isinstance(exc, (MissingSource, models.OutputLimit))
-                        or call is None
-                        or attempt
-                    ):
-                        raise
-                    repair = (
-                        f"{exc}。上一条查询：{plan.sql if 'plan' in locals() else '无'}"
-                    )
-                    yield step(2, "running", "首次生成未通过校验，正在重新生成。")
+            filters = exclusion_filters(effective)
+            async for update in plan_query(
+                effective,
+                schema,
+                interpreted_year,
+                filters,
+                example,
+                reply,
+                credentials,
+                context,
+                scope,
+                referenced_units,
+                execution,
+            ):
+                if isinstance(update, QueryResult):
+                    result = update
+                else:
+                    i, state, detail = update
+                    yield step(i, state, detail)
+            plan, sql, cols, rows, tables = (
+                result.plan,
+                result.sql,
+                result.columns,
+                result.rows,
+                result.tables,
+            )
+            selection, excluded = filters
             yield step(
                 0,
                 "done",
@@ -771,7 +433,7 @@ def ask(req: Ask):
                 await asyncio.to_thread(
                     unit_report, effective, cols, rows, interpreted_year
                 )
-                if not fixed
+                if not result.fixed
                 else None
             )
             if report:
@@ -804,11 +466,10 @@ def ask(req: Ask):
                     insights, _ = await explain_results(
                         credentials,
                         req.question,
-                        cols,
-                        rows,
                         stats,
                         plan.logic,
-                        schema,
+                        findings,
+                        len(rows),
                         call,
                     )
                     findings = insights
@@ -881,7 +542,7 @@ def ask(req: Ask):
                 "created_at": now(),
                 "sources": tables,
             }
-            sid = await asyncio.to_thread(persist, req, answer)
+            sid = await asyncio.to_thread(persist, run, answer)
             yield last
             yield event("result", {"session_id": sid})
         except (sqlite3.Error, ValueError, HTTPException) as exc:
@@ -920,8 +581,5 @@ def ask(req: Ask):
                 },
             )
 
-    return StreamingResponse(
-        generate(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    events = generate()
+    return event_stream(run.stream(events) if req.request_id else events)
