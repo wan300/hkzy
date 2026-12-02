@@ -239,6 +239,10 @@ def initialize():
             )
             con.execute("DELETE FROM qa_examples")
             con.execute("PRAGMA user_version=2")
+        request_columns = {r[1] for r in con.execute("PRAGMA table_info(qa_requests)")}
+        for name, kind in (("attempt", "TEXT"), ("expires_at", "REAL")):
+            if name not in request_columns:
+                con.execute(f"ALTER TABLE qa_requests ADD COLUMN {name} {kind}")
         con.executemany(
             "INSERT OR IGNORE INTO app_configs VALUES(?,?,?)",
             [(k, dumps(v), now()) for k, v in DEFAULTS.items()],

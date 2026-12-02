@@ -46,6 +46,7 @@ class SalesRequirements:
     dimensions: list[str]
     filters: list[str]
     ranking: tuple[int, str] | None
+    aggregation: str = "SUM"
 
     def validate(self, columns, rows):
         if columns != self.dimensions + self.metrics:
@@ -161,6 +162,16 @@ def project_plan(q, scope, year, period=None, units=(), lines=(), industries=())
     )
 
 
+def annual_company_plan(q, scope, year):
+    annual = annual_source_sql(scope)
+    if annual and company_attainment(q):
+        return Plan(
+            company_total_sql(f"SELECT {year} AS 年度", annual),
+            "按年度分别汇总所有单元的商业目标与收入，再计算整体完成率。",
+        )
+    return None
+
+
 def local_plan(q, scope):
     year = year_for(q, scope)
     if re.search(r"(?<!专)项目|风险|商机|投标|商务阶段", q):
@@ -203,11 +214,8 @@ def local_plan(q, scope):
     direction = "ASC" if any(w in q for w in ("倒数", "最低", "升序")) else "DESC"
     goal = any(w in q for w in ("目标", "完成率", "达成", "差距", "缺口", "达标"))
     annual = annual_source_sql(scope)
-    if annual and company_attainment(q):
-        return Plan(
-            company_total_sql(f"SELECT {year} AS 年度", annual),
-            "按年度分别汇总所有单元的商业目标与收入，再计算整体完成率。",
-        )
+    if plan := annual_company_plan(q, scope, year):
+        return plan
     if unit and annual and single_unit_diagnosis(q):
         select = f"SELECT business_unit AS 经营单元,fiscal_year AS 年度 FROM ({annual}) WHERE business_unit='{unit}' AND fiscal_year={year}"
         return Plan(

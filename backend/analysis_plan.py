@@ -3,12 +3,20 @@
 import re
 from datetime import date
 
+from .attainment import metric_name
+from .goal_metrics import (
+    annual_source_sql,
+    company_attainment,
+    single_unit_diagnosis,
+    validate_goal_metrics,
+)
 from .db import INDUSTRIES, LINES, UNITS
 from .planner import (
     METRICS,
     YEAR_PATTERN,
     Plan,
     SalesRequirements,
+    annual_company_plan,
     business_today,
     choose,
     project_plan,
@@ -242,6 +250,14 @@ def customer_ranking(question):
     return count, direction
 
 
+def aggregation_requested(question):
+    return bool(
+        re.search(
+            "平均|均值|笔均|均额|[日月年季]均|中位数|中位值|分位数|标准差", question
+        )
+    )
+
+
 def extended_plan(q, scope, year, *, filters=None, ranking=None):
     selection, excluded = filters if filters is not None else exclusion_filters(q)
     units = selected_units(selection)
@@ -307,6 +323,27 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
     )
     if re.search("华东|华北|华南|西南|东北大区", q) and not units:
         raise ValueError("缺少大区与经营单元的对应关系，请指定单元或配置业务术语。")
+    if rollup := annual_company_plan(q, scope, year):
+        return rollup
+    average = bool(re.search("平均|均值|笔均|均额|[日月年季]均", q))
+    if average:
+        # Only select a local average when all qualifiers have a place in this plan.
+        residual = selection
+        for term in [*units, *lines, *industries, *(d[0] for d in dimensions)]:
+            residual = residual.replace(term, "")
+        residual = re.sub(
+            r"20\d{2}年?|今年|本年|去年|年度|(?:[1-9]|1[0-2])月|第?[一二三四1-4]季度|[上下]半年|"
+            r"合同金额|销售额|平均值?|均值|笔均|均额|每笔合同|每笔|单笔|每个|统计|计算|"
+            r"请问|查询|分别|分组|多少|全公司|政企|[的各按和与及为是、，,？?。\s]",
+            "",
+            residual,
+        )
+        if metrics != ["contract_amount"] or residual:
+            raise LocalPlanLimit(
+                "本地平均值支持每笔合同金额。请明确分母或使用在线模型。"
+            )
+    elif re.search("中位数|中位值|分位数|标准差", q):
+        raise LocalPlanLimit("本地规则无法核对该聚合方式，请使用在线模型。")
     goal_dimensions = {field for _, field in dimensions}
     if goal and (
         goal_dimensions & {"industry", "product_model", "end_customer"}
@@ -350,6 +387,7 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
         or projects
         or detail
         or complex_sales
+        or average
         or any(field == "end_customer" for _, field in dimensions)
         or excluded
         or ranking
@@ -464,7 +502,7 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
         raise LocalPlanLimit(
             "当前目标分析支持逐单元查询或全体经营单元对比。请分别选择目标口径和单元。"
         )
-    if (health or units) and not dimensions and not excluded:
+    if (health or units) and not dimensions and not excluded and not average:
         dimensions = [("经营单元", "business_unit")]
     if health:
         metrics = [
@@ -488,7 +526,7 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
         required.add("sign_date")
     if "政企" in clean:
         required.add("industry_category")
-    if detail:
+    if detail or average:
         required.add("contract_no")
     sales_sources = (
         "sales_ledger",
@@ -508,8 +546,11 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
             f"SELECT contract_no AS 合同编号,sign_date AS 签约日,business_unit AS 经营单元,end_customer AS 客户,contract_amount AS 合同金额_万元,recognized_revenue AS 收入_万元,received_payment AS 回款_万元 FROM {table} WHERE {where} ORDER BY sign_date,contract_no",
             when + "按合同逐笔列示。",
         )
+    aggregate = "AVG" if average else "SUM"
+    labels = [("平均" if average else "") + LABELS[m] for m in metrics]
     fields = [f"{field} AS {label}" for label, field in dimensions] + [
-        f"ROUND(SUM({m}),2) AS {LABELS[m]}" for m in metrics
+        f"ROUND({aggregate}({metric}),2) AS {label}"
+        for metric, label in zip(metrics, labels)
     ]
     if health:
         fields += [
@@ -518,6 +559,8 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
         ]
     groups = ",".join(f for _, f in dimensions)
     logic = when + "按所选条件汇总" + "、".join(LABELS[m] for m in metrics)
+    if average:
+        logic = when + "按每笔非空合同金额计算算术平均值。"
     if excluded:
         logic += "，排除" + "、".join(v for values in excluded.values() for v in values)
     ordering = " ORDER BY " + groups if groups else ""
@@ -537,11 +580,74 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
         + ordering,
         logic,
         SalesRequirements(
-            [LABELS[m] for m in metrics],
+            labels,
             [label for label, _ in dimensions],
             conditions,
             ranking,
+            aggregate,
         )
-        if excluded or ranking
+        if excluded or ranking or average
         else None,
     )
+
+
+def validate_result(question, schema, cols, rows, tables, referenced_units):
+    normalized = [metric_name(c) for c in cols]
+    validate_goal_metrics(normalized, rows, tables)
+    if (
+        annual_source_sql(schema)
+        and re.search(r"(?:各个?|所有|每个|按|逐个)(?:经营)?单元", question)
+        and re.search("完成率|达成率", question)
+        and not company_attainment(question)
+        and not re.search(
+            "商解|保底|产品|月|季度|半年|同比|环比|跨年|逐年|历年|覆盖", question
+        )
+    ):
+        required = {
+            "经营单元",
+            "商业目标_万元",
+            "已计收收入_万元",
+            "商业完成率_pct",
+            "目标缺口_万元",
+        }
+        if not required.issubset(normalized):
+            raise ValueError(
+                "请返回各经营单元的年度商业目标、已计收收入、目标缺口和商业完成率，以便核对。"
+            )
+        unit_index = normalized.index("经营单元")
+        units = [r[unit_index] for r in rows]
+        if any(not isinstance(u, str) or not u.strip() for u in units) or len(
+            set(units)
+        ) != len(rows):
+            raise ValueError("请按经营单元汇总，每个单元只返回一行。")
+    if (
+        rows
+        and re.search(
+            "同比(?:变化率|增幅|增长率|降幅|百分比|增速)",
+            question,
+        )
+        and not any(
+            re.search(
+                "同比|增长率|变化率|增幅|降幅|增速|yoy",
+                c,
+                re.IGNORECASE,
+            )
+            for c in cols
+        )
+    ):
+        raise ValueError(
+            "请在结果表中返回用户要求的同比百分比列，并同时返回本期与上期收入。"
+        )
+    if (
+        referenced_units
+        and single_unit_diagnosis(question)
+        and (
+            "经营单元" not in cols
+            or {r[cols.index("经营单元")] for r in rows} != set(referenced_units)
+        )
+    ):
+        raise ValueError(
+            "上轮完整数据中符合排名条件的单元为"
+            + "、".join(referenced_units)
+            + "，请仅查询这些单元。"
+        )

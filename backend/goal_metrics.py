@@ -134,14 +134,23 @@ def single_unit_diagnosis(question):
 
 def company_attainment(question):
     """Recognize requests for a single annual company-wide commercial roll-up."""
+    if not re.search("全公司|全体经营单元|所有经营单元.*汇总|公司整体", question):
+        return False
+    if not re.search("商业目标|完成率|达成率", question):
+        return False
+    # Every remaining word must fit the one-year whole-company formula.
+    # An unknown qualifier must go back to planning with its wording intact.
+    residual = re.sub(
+        r"20\d{2}年?|今年|去年|本年|年度|全公司|全体经营单元|所有经营单元|公司|整体|"
+        r"已计收收入|总收入|收入|商业目标|总目标|目标缺口|缺口|商业完成率|完成率|达成率|"
+        r"汇总|合计|加总|分别|各是|是多少|多少|请问|查询|计算|给我|看一下|"
+        r"[把后的、，,。？?：:及与和是\s]",
+        "",
+        question,
+    )
     return (
-        re.search("全公司|全体经营单元|所有经营单元.*汇总|公司整体", question)
-        and re.search("商业目标|完成率|达成率", question)
-        and not named_unit(question)
-        and not re.search(
-            "按|排除|仅|除了|同比|环比|商解|保底|行业|产品|季度|月|半年|截至|截止|排名|未达标|超额|对比|分别列出|明细|个数|多少个|数量|合同|回款|去年同期",
-            question,
-        )
+        not residual.strip()
+        and len(set(re.findall(r"20\d{2}|今年|去年|本年", question))) <= 1
     )
 
 

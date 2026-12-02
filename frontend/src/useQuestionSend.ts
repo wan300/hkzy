@@ -40,6 +40,7 @@ export function useQuestionSend({
   )
   const [steps, setSteps] = useState<Step[]>([])
   const [failure, setFailure] = useState<SubmissionFailure | null>(null)
+  const interrupted = useRef<{ body: string; id: string } | null>(null)
   const control = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -57,9 +58,23 @@ export function useQuestionSend({
   ) {
     question = question.trim()
     if (control.current || !question) return
-    const requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)))
-      .map((n) => n.toString(16).padStart(8, '0'))
-      .join('')
+    const body = {
+      question,
+      sources,
+      local,
+      branch: !!turn && session?.turns.at(-1)?.id !== turn.id,
+      session_id: session?.id,
+      turn_id: turn?.id,
+      version: turn?.version,
+    }
+    const signature = JSON.stringify(body)
+    const requestId =
+      interrupted.current?.body === signature
+        ? interrupted.current.id
+        : Array.from(crypto.getRandomValues(new Uint32Array(4)))
+            .map((n) => n.toString(16).padStart(8, '0'))
+            .join('')
+    interrupted.current = null
     const controller = new AbortController()
     control.current = controller
     onStart()
@@ -70,16 +85,7 @@ export function useQuestionSend({
       let sessionId: string
       try {
         sessionId = await streamQuestion(
-          {
-            question,
-            sources,
-            local,
-            request_id: requestId,
-            branch: !!turn && session?.turns.at(-1)?.id !== turn.id,
-            session_id: session?.id,
-            turn_id: turn?.id,
-            version: turn?.version,
-          },
+          { ...body, request_id: requestId },
           controller.signal,
           (index, step) => {
             if (control.current !== controller) return
@@ -99,6 +105,12 @@ export function useQuestionSend({
       } catch (error) {
         if (control.current !== controller) return
         if (!controller.signal.aborted) {
+          if (
+            error instanceof TypeError ||
+            (error as { retrySameRequest?: boolean }).retrySameRequest
+          ) {
+            interrupted.current = { body: signature, id: requestId }
+          }
           const { message, source, local, execution } =
             error as SubmissionFailure
           setFailure({ message, source, local, execution, turn })

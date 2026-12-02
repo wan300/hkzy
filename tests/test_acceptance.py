@@ -198,7 +198,7 @@ class Platform(unittest.TestCase):
                 new=AsyncMock(
                     side_effect=[
                         (json.dumps({"sql": sql, "logic": logic}), 1),
-                        (json.dumps({"findings": ["已分别汇总两个月的收入。"]}), 1),
+                        (json.dumps({"findings": [1]}), 1),
                     ]
                 ),
             ),
@@ -840,7 +840,7 @@ class Platform(unittest.TestCase):
                 elif "findings" in payload["messages"][0]["content"]:
                     content = json.dumps(
                         {
-                            "findings": ["结果汇总了所选目标台账。"],
+                            "findings": [1],
                             "followups": [
                                 "各单元目标是多少？",
                                 "目标前五是哪些？",

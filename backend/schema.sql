@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS llm_models(id TEXT PRIMARY KEY,name TEXT UNIQUE,base_
  model_name TEXT,is_default INTEGER,is_active INTEGER,created_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS active_model ON llm_models(is_active) WHERE is_active=1;
 
-CREATE TABLE IF NOT EXISTS qa_requests(id TEXT, session_id TEXT, canceled INTEGER DEFAULT 0, request_hash TEXT, owner TEXT NOT NULL, PRIMARY KEY(owner,id));
+CREATE TABLE IF NOT EXISTS qa_requests(id TEXT, session_id TEXT, canceled INTEGER DEFAULT 0, request_hash TEXT, attempt TEXT, expires_at REAL, owner TEXT NOT NULL, PRIMARY KEY(owner,id));
 CREATE TABLE IF NOT EXISTS qa_examples(question TEXT NOT NULL, sql TEXT NOT NULL, logic TEXT NOT NULL, scope TEXT NOT NULL, basis INTEGER, PRIMARY KEY(question,scope));
 CREATE TABLE IF NOT EXISTS qa_access(hash TEXT PRIMARY KEY, kind TEXT NOT NULL, subject TEXT NOT NULL, role TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS qa_access_expiry ON qa_access(expires);
