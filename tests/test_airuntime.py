@@ -114,6 +114,41 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(t["answer"]["columns"], ["经营单元", "收入_万元"])
             self.assertEqual(t["answer"]["execution"]["repairs"], 1)
 
+    def test_unit_count_and_group_labels_follow_question_shape(self):
+        count_sql = """SELECT COUNT(*) AS 单元数 FROM report_units
+            WHERE fiscal_year=2026 AND recognized_revenue>commercial_target"""
+        with patch(
+            "backend.models.completion",
+            side_effect=[
+                (json.dumps({"sql": count_sql, "logic": "统计超额单元数量"}), 1),
+                ('{"findings":[1]}', 1),
+            ],
+        ):
+            _, turn = self.saved(
+                self.ask(
+                    "2026年各经营单元中，完成率超过100%的有多少个？", ["report_units"]
+                )
+            )
+            self.assertEqual(turn["answer"]["execution"]["repairs"], 0)
+            with database(readonly=True) as db:
+                self.assertEqual(
+                    turn["answer"]["rows"], [[db.execute(count_sql).fetchone()[0]]]
+                )
+
+        sql = """SELECT business_unit AS 经营单元,ROUND(SUM(recognized_revenue),2) AS 收入_万元
+            FROM sales_ledger WHERE fiscal_year=2026 GROUP BY business_unit"""
+        wrong = sql.replace("business_unit", "product_line")
+        with patch(
+            "backend.models.completion",
+            side_effect=[
+                (json.dumps({"sql": query, "logic": "分组"}), 1)
+                for query in (wrong, sql)
+            ]
+            + [('{"findings":[1]}', 1)],
+        ):
+            _, turn = self.saved(self.ask("2026年各经营单元收入", ["sales_ledger"]))
+            self.assertEqual(turn["answer"]["execution"]["repairs"], 1)
+
     def test_average_phrasings_and_false_unit_labels(self):
         with patch(
             "backend.models.completion",
@@ -213,6 +248,8 @@ class RuntimeTests(unittest.TestCase):
             gateway.assert_awaited_once()
 
     def test_disconnect_keeps_the_owner_alive_until_replay_receives_the_result(self):
+        sid, _ = self.saved(self.ask("你好", []))
+
         async def disconnected_reader():
             run = QuestionRun(
                 Ask(question="你好", request_id="disconnect"), "管理员", "owner"
@@ -224,10 +261,7 @@ class RuntimeTests(unittest.TestCase):
                 yield "planning"
                 await resume.wait()
                 with database() as db:
-                    db.execute(
-                        "INSERT INTO qa_sessions(id,user_name) VALUES('saved','管理员')"
-                    )
-                    run.finish(db, "saved")
+                    run.finish(db, sid)
                 yield "result"
 
             stream = run.stream(events())
@@ -243,7 +277,7 @@ class RuntimeTests(unittest.TestCase):
                     db.execute(
                         "SELECT session_id FROM qa_requests WHERE id='disconnect'"
                     ).fetchone()[0],
-                    "saved",
+                    sid,
                 )
 
         asyncio.run(disconnected_reader())

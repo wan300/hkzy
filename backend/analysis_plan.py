@@ -600,7 +600,7 @@ def full_unit_comparison(question):
         r"20\d{2}年?|今年|去年|本年|年度|各个?|不同|所有|全部|每个|逐个|经营单元|单元|"
         r"商业目标|年度目标|总目标|目标缺口|目标|缺口|已计收收入|收入|商业完成率|完成率|达成率|"
         r"从高到低|从低到高|升序|降序|排序|排列|排名|逐一|比较|对比|分别|列出|"
-        r"请问|查询|查看|是多少|多少|怎样|如何|[按的请及与和是、，,？?。\s]",
+        r"合同金额|销售额|回款|应收|销量|台套数|请问|查询|查看|是多少|多少|怎样|如何|[按的请及与和是、，,？?。\s]",
         "",
         question,
     )
@@ -613,16 +613,46 @@ def validate_result(question, schema, cols, rows, tables, referenced_units, year
     by_unit = bool(
         re.search(r"(?:各个?|所有|全部|每个|不同|按|逐个)(?:经营)?单元", question)
     )
-    combined = company_attainment(question) or re.search(
-        r"(?:所有|全体|各个?|全部)(?:经营)?单元(?:汇总后|加总后|合起来)|(?:多少个|几个|多少家)(?:经营)?单元|单元(?:个数|数量)",
+    count_units = re.search(
+        r"(?:多少个|几个|多少家)(?:经营)?单元|单元(?:个数|数量)|(?:有|共计?|共有)(?:多少|几)(?:个|家)(?:呢|吗)?[？?。\s]*$",
         question,
     )
-    if by_unit and not combined and "经营单元" not in normalized:
+    combined = (
+        company_attainment(question)
+        or count_units
+        or re.search(
+            r"(?:所有|全体|各个?|全部)(?:经营)?单元(?:汇总后|加总后|合起来)", question
+        )
+    )
+    if not by_unit or combined:
+        by_unit = False
+    elif "经营单元" not in normalized:
         raise ValueError("问题要求按经营单元列示，请在结果中返回经营单元及所问指标。")
+    else:
+        unit_index = normalized.index("经营单元")
+        units = [r[unit_index] for r in rows]
+        # Synthetic labels (e.g. a product line aliased as a business unit)
+        # must not pass a column-name check. Source views can have distinct cohorts.
+        with database(readonly=True) as db:
+            known = {
+                record[0]
+                for table in tables
+                if "business_unit" in schema[table]
+                for record in db.execute(f"SELECT DISTINCT business_unit FROM {table}")
+            }
+        if any(
+            not isinstance(u, str) or not u.strip() or u not in known for u in units
+        ):
+            raise ValueError("结果包含台账中不存在的经营单元，请按真实单元重新查询。")
+        if (
+            full_unit_comparison(question)
+            and len(set(units)) != len(units)
+            and len(set(re.findall(YEAR_PATTERN, question))) <= 1
+        ):
+            raise ValueError("请按经营单元汇总，每个单元只返回一行。")
     if (
         annual_source_sql(schema)
         and by_unit
-        and not combined
         and re.search("完成率|达成率", question)
         and len(set(re.findall(YEAR_PATTERN, question))) <= 1
         and not re.search(
@@ -641,11 +671,7 @@ def validate_result(question, schema, cols, rows, tables, referenced_units, year
             raise ValueError(
                 "请返回各经营单元的年度商业目标、已计收收入、目标缺口和商业完成率，以便核对。"
             )
-        unit_index = normalized.index("经营单元")
-        units = [r[unit_index] for r in rows]
-        if any(not isinstance(u, str) or not u.strip() for u in units) or len(
-            set(units)
-        ) != len(rows):
+        if len(set(units)) != len(rows):
             raise ValueError("请按经营单元汇总，每个单元只返回一行。")
         annual = annual_source_sql(schema)
         with database(readonly=True) as db:
