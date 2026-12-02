@@ -1,0 +1,7 @@
+services:
+  web:
+    ports:
+      - "${QA_TLS_BIND:-0.0.0.0}:${QA_TLS_PORT:-443}:8443"
+    volumes:
+      - ./deploy/https.conf:/etc/nginx/qa-listeners/https.conf:ro
+      - ${QA_TLS_DIR:?Provide a directory containing fullchain.pem and privkey.pem}:/etc/nginx/tls:ro

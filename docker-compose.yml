@@ -1,0 +1,51 @@
+x-api-build: &api-build
+  context: .
+  dockerfile: backend/Dockerfile
+
+services:
+  data-permissions:
+    build: *api-build
+    user: "0:0"
+    network_mode: none
+    volumes:
+      - qa-data:/app/data
+    command:
+      - sh
+      - -ec
+      - |
+        chown 10001:10001 /app/data
+        chmod 0700 /app/data
+        for f in /app/data/model.key /app/data/wenshu.sqlite3 /app/data/wenshu.sqlite3-wal /app/data/wenshu.sqlite3-shm /app/data/wenshu.sqlite3-journal; do
+          if [ -f "$$f" ] && [ ! -L "$$f" ]; then chown 10001:10001 "$$f"; chmod 0600 "$$f"; fi
+        done
+  api:
+    build: *api-build
+    depends_on:
+      data-permissions:
+        condition: service_completed_successfully
+    environment:
+      FORWARDED_ALLOW_IPS: "*"
+      QA_MODEL_BASE_URLS: "${QA_MODEL_BASE_URLS:-}"
+      ANTHROPIC_WORKSPACE_ID: "${ANTHROPIC_WORKSPACE_ID:-}"
+      DEEPSEEK_PLANNING_EFFORT: "${DEEPSEEK_PLANNING_EFFORT:-default}"
+    volumes:
+      - qa-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "127.0.0.1:${QA_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  qa-data:
+

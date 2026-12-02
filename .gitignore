@@ -1,0 +1,10 @@
+data/
+.env
+__pycache__/
+*.pyc
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+output/
+.playwright-cli/
+.ruff_cache/

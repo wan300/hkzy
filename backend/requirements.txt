@@ -1,0 +1,6 @@
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn==0.40.0
+httpx==0.28.1
+cryptography==51.0.0
+XlsxWriter==3.2.5
