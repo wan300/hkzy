@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 
 from . import models
 from .access import current
+from .airuntime import QueryResult, QuestionRun, event, plan_query, question_run
 from .analysis_plan import (
     describe_period,
     exclusion_filters,
@@ -17,8 +18,6 @@ from .analysis_plan import (
     selected_units,
 )
 from .attainment import UNIT_LOGIC, metric_name, unit_report
-from .airuntime import QueryResult, QuestionRun, plan_query, question_run
-from .model_analysis import explain_results
 from .conversation import conversation_reply
 from .db import (
     INDUSTRIES,
@@ -32,9 +31,12 @@ from .db import (
     uid,
 )
 from .goal_metrics import (
+    annual_source_sql,
+    company_attainment,
     goal_findings,
     ranked_units,
 )
+from .model_analysis import explain_results
 from .planner import MissingSource, local_plan, year_for
 from .platform import get_session
 from .query import catalog, presentation, summarize
@@ -139,10 +141,6 @@ def persist(run, answer):
                 ),
             )
     return sid
-
-
-def event(name, data):
-    return "event: " + name + "\ndata: " + dumps(data) + "\n\n"
 
 
 @router.post("/requests/{rid}/stop")
@@ -333,11 +331,13 @@ def ask(run: Annotated[QuestionRun, Depends(question_run)]):
             raise HTTPException(
                 422, "查询经营数据需要至少一个数据源，请在上方选择相关台账或报表。"
             )
-        model, credentials = (
-            ("问数助手", None)
-            if reply
-            else models.active(db, cfg["model"] and not req.local)
-        )
+        if reply:
+            model, credentials = "问数助手", None
+        elif company_attainment(effective) and annual_source_sql(scope):
+            example = None
+            model, credentials = models.LOCAL, None
+        else:
+            model, credentials = models.active(db, cfg["model"] and not req.local)
 
     async def generate():
         start = time.perf_counter()
@@ -581,4 +581,5 @@ def ask(run: Annotated[QuestionRun, Depends(question_run)]):
                 },
             )
 
-    return event_stream(generate())
+    events = generate()
+    return event_stream(run.stream(events) if req.request_id else events)

@@ -99,6 +99,55 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(len({r[0] for r in a["rows"]}), len(a["rows"]))
                 self.assertGreater(len(a["rows"]), 1)
 
+    def test_sales_only_unit_query_repairs_a_missing_dimension(self):
+        queries = [
+            "SELECT SUM(recognized_revenue) AS 收入_万元 FROM sales_ledger",
+            "SELECT business_unit AS 经营单元, ROUND(SUM(recognized_revenue),2) AS 收入_万元 FROM sales_ledger WHERE fiscal_year=2026 GROUP BY business_unit",
+        ]
+        replies = [
+            (json.dumps({"logic": "按经营单元汇总", "sql": sql}), 1) for sql in queries
+        ]
+        with patch(
+            "backend.models.completion", side_effect=[*replies, ('{"findings":[1]}', 1)]
+        ):
+            _, t = self.saved(self.ask("2026年各经营单元收入", ["sales_ledger"]))
+            self.assertEqual(t["answer"]["columns"], ["经营单元", "收入_万元"])
+            self.assertEqual(t["answer"]["execution"]["repairs"], 1)
+
+    def test_average_phrasings_and_false_unit_labels(self):
+        with patch(
+            "backend.models.completion",
+            new_callable=AsyncMock,
+            return_value=('{"findings":[1]}', 1),
+        ):
+            for q in (
+                "2026年平均每笔合同金额是多少？",
+                "2026年每笔合同的平均金额",
+                "2026年各单元的平均合同金额",
+            ):
+                _, t = self.saved(self.ask(q, ["sales_ledger"]))
+                self.assertEqual(
+                    t["answer"]["execution"]["requirements"]["aggregation"], "AVG"
+                )
+        good = """SELECT business_unit AS 经营单元, commercial_target AS 商业目标_万元,
+            recognized_revenue AS 收入_万元, ROUND(100*recognized_revenue/NULLIF(commercial_target,0),2) AS 完成率_pct
+            FROM report_units WHERE fiscal_year=2026"""
+        for wrong in (
+            good.replace("business_unit AS", "'全公司合计' AS") + " LIMIT 1",
+            good + " LIMIT 1",
+        ):
+            with patch(
+                "backend.models.completion",
+                side_effect=[
+                    (json.dumps({"sql": sql, "logic": "逐单元"}), 1)
+                    for sql in (wrong, good)
+                ],
+            ):
+                _, t = self.saved(
+                    self.ask("2026年不同经营单元的商业目标与完成率", ["report_units"])
+                )
+                self.assertEqual(t["answer"]["execution"]["repairs"], 1)
+
     def test_invalid_or_free_text_summary_falls_back(self):
         q = "2026年每笔合同的平均合同金额"
         for refs in (["收入为0.01万元"], [999], [True]):
@@ -133,12 +182,12 @@ class RuntimeTests(unittest.TestCase):
 
         original_result = QuestionRun.result
         sid, first = self.saved(self.ask("你好", []))
-        payload = dict(
-            request_id="same",
-            session_id=sid,
-            turn_id=first["id"],
-            version=first["version"],
-        )
+        payload = {
+            "request_id": "same",
+            "session_id": sid,
+            "turn_id": first["id"],
+            "version": first["version"],
+        }
 
         def send():
             return self.ask("2026年每笔合同的平均合同金额", ["sales_ledger"], **payload)
@@ -162,6 +211,62 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(result_sid, sid)
                 self.assertEqual(turn["version"], first["version"] + 1)
             gateway.assert_awaited_once()
+
+    def test_disconnect_keeps_the_owner_alive_until_replay_receives_the_result(self):
+        async def disconnected_reader():
+            run = QuestionRun(
+                Ask(question="你好", request_id="disconnect"), "管理员", "owner"
+            )
+            run.claim()
+            resume = asyncio.Event()
+
+            async def events():
+                yield "planning"
+                await resume.wait()
+                with database() as db:
+                    db.execute(
+                        "INSERT INTO qa_sessions(id,user_name) VALUES('saved','管理员')"
+                    )
+                    run.finish(db, "saved")
+                yield "result"
+
+            stream = run.stream(events())
+            self.assertEqual(await anext(stream), "planning")
+            await stream.aclose()
+            replay = QuestionRun(run.ask, "管理员", "duplicate")
+            replay.claim()
+            self.assertFalse(replay.executing)
+            resume.set()
+            await run.worker
+            with database(readonly=True) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT session_id FROM qa_requests WHERE id='disconnect'"
+                    ).fetchone()[0],
+                    "saved",
+                )
+
+        asyncio.run(disconnected_reader())
+
+    def test_multi_year_unit_comparison_can_repeat_units_across_years(self):
+        sql = """SELECT fiscal_year AS 年度, business_unit AS 经营单元, commercial_target AS 商业目标_万元,
+            recognized_revenue AS 收入_万元, ROUND(100*recognized_revenue/NULLIF(commercial_target,0),2) AS 完成率_pct
+            FROM report_units WHERE fiscal_year IN (2025,2026)"""
+        with patch(
+            "backend.models.completion",
+            side_effect=[
+                (json.dumps({"sql": sql, "logic": "按年和经营单元比较"}), 1),
+                ('{"findings":[1]}', 1),
+            ],
+        ):
+            _, t = self.saved(
+                self.ask("2025年和2026年各经营单元的商业目标和完成率", ["report_units"])
+            )
+            with database(readonly=True) as db:
+                self.assertEqual(
+                    len(t["answer"]["rows"]), len(db.execute(sql).fetchall())
+                )
+            self.assertEqual(t["answer"]["execution"]["repairs"], 0)
 
     def test_failed_attempt_can_retry_and_running_stop_fences_commit(self):
         q = "2026年各产品线收入"

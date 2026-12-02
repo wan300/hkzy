@@ -14,6 +14,7 @@ from .goal_metrics import (
     annual_bridge_sql,
     annual_source_sql,
     company_attainment,
+    company_goal_question,
     company_total_sql,
     named_unit,
     single_unit_diagnosis,
@@ -216,6 +217,10 @@ def local_plan(q, scope):
     annual = annual_source_sql(scope)
     if plan := annual_company_plan(q, scope, year):
         return plan
+    if annual and company_goal_question(q) and not unit and not requested_group:
+        raise ValueError(
+            "这些条件超出全公司年度汇总口径，请明确年度和筛选条件，或使用在线模型。"
+        )
     if unit and annual and single_unit_diagnosis(q):
         select = f"SELECT business_unit AS 经营单元,fiscal_year AS 年度 FROM ({annual}) WHERE business_unit='{unit}' AND fiscal_year={year}"
         return Plan(

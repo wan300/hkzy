@@ -11,12 +11,23 @@ const stepTitles = [
   '执行结束',
 ]
 
+type QuestionBody = {
+  question: string
+  sources: string[]
+  local: boolean
+  branch: boolean
+  session_id?: string
+  turn_id?: string
+  version?: number
+}
+
 type SubmissionFailure = {
   message: string
   source?: string[]
   local?: boolean
   execution?: Answer['execution']
   turn?: Turn
+  interrupted?: { body: QuestionBody; retry: () => Promise<void> }
 }
 
 type Options = {
@@ -40,7 +51,6 @@ export function useQuestionSend({
   )
   const [steps, setSteps] = useState<Step[]>([])
   const [failure, setFailure] = useState<SubmissionFailure | null>(null)
-  const interrupted = useRef<{ body: string; id: string } | null>(null)
   const control = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -67,14 +77,30 @@ export function useQuestionSend({
       turn_id: turn?.id,
       version: turn?.version,
     }
-    const signature = JSON.stringify(body)
-    const requestId =
-      interrupted.current?.body === signature
-        ? interrupted.current.id
-        : Array.from(crypto.getRandomValues(new Uint32Array(4)))
-            .map((n) => n.toString(16).padStart(8, '0'))
-            .join('')
-    interrupted.current = null
+    const previous = failure?.interrupted
+    if (
+      !turn &&
+      !local &&
+      previous?.body.question === question &&
+      previous.body.session_id === body.session_id &&
+      JSON.stringify(previous.body.sources) === JSON.stringify(sources)
+    ) {
+      return previous.retry()
+    }
+    const requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)))
+      .map((n) => n.toString(16).padStart(8, '0'))
+      .join('')
+    return submit(body, turn, requestId)
+  }
+
+  async function submit(
+    body: QuestionBody,
+    turn: Turn | undefined,
+    requestId: string,
+  ) {
+    if (control.current) return
+    const { question, sources } = body
+    const interrupted = { body, retry: () => submit(body, turn, requestId) }
     const controller = new AbortController()
     control.current = controller
     onStart()
@@ -105,15 +131,19 @@ export function useQuestionSend({
       } catch (error) {
         if (control.current !== controller) return
         if (!controller.signal.aborted) {
-          if (
-            error instanceof TypeError ||
-            (error as { retrySameRequest?: boolean }).retrySameRequest
-          ) {
-            interrupted.current = { body: signature, id: requestId }
-          }
           const { message, source, local, execution } =
             error as SubmissionFailure
-          setFailure({ message, source, local, execution, turn })
+          const uncertain =
+            error instanceof TypeError ||
+            (error as { retrySameRequest?: boolean }).retrySameRequest
+          setFailure({
+            message,
+            source,
+            local,
+            execution,
+            turn,
+            interrupted: uncertain ? interrupted : undefined,
+          })
           notify(message, 'error')
           restoreDraft(question)
           return
@@ -124,7 +154,9 @@ export function useQuestionSend({
         } catch {
           if (control.current === controller) {
             restoreDraft(question)
-            notify('连接中断，请在历史中确认查询状态', 'error')
+            const message = '连接中断，可核对原请求的执行状态。'
+            setFailure({ message, turn, interrupted })
+            notify(message, 'error')
           }
           return
         }

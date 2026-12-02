@@ -2,15 +2,16 @@
 
 import re
 from datetime import date
+from math import isclose
 
 from .attainment import metric_name
+from .db import INDUSTRIES, LINES, UNITS, database
 from .goal_metrics import (
     annual_source_sql,
     company_attainment,
     single_unit_diagnosis,
     validate_goal_metrics,
 )
-from .db import INDUSTRIES, LINES, UNITS
 from .planner import (
     METRICS,
     YEAR_PATTERN,
@@ -264,6 +265,8 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
     if filters is None:
         ranking = customer_ranking(q)
     metrics = list(dict.fromkeys(value for word, value in METRICS.items() if word in q))
+    if not metrics and re.search(r"(?:每笔|单笔|每份)合同的?(?:平均|笔均)?金额", q):
+        metrics = ["contract_amount"]
     clean = selection
     for unit in units:
         clean = clean.replace(unit, "")
@@ -328,12 +331,12 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
     average = bool(re.search("平均|均值|笔均|均额|[日月年季]均", q))
     if average:
         # Only select a local average when all qualifiers have a place in this plan.
-        residual = selection
+        residual = clean
         for term in [*units, *lines, *industries, *(d[0] for d in dimensions)]:
             residual = residual.replace(term, "")
         residual = re.sub(
             r"20\d{2}年?|今年|本年|去年|年度|(?:[1-9]|1[0-2])月|第?[一二三四1-4]季度|[上下]半年|"
-            r"合同金额|销售额|平均值?|均值|笔均|均额|每笔合同|每笔|单笔|每个|统计|计算|"
+            r"合同金额|销售额|平均值?|均值|笔均|均额|每笔|每份|单笔|合同|金额|每个|统计|计算|"
             r"请问|查询|分别|分组|多少|全公司|政企|[的各按和与及为是、，,？?。\s]",
             "",
             residual,
@@ -591,16 +594,40 @@ def extended_plan(q, scope, year, *, filters=None, ranking=None):
     )
 
 
-def validate_result(question, schema, cols, rows, tables, referenced_units):
+def full_unit_comparison(question):
+    """Only require the complete cohort for an unfiltered annual comparison."""
+    residual = re.sub(
+        r"20\d{2}年?|今年|去年|本年|年度|各个?|不同|所有|全部|每个|逐个|经营单元|单元|"
+        r"商业目标|年度目标|总目标|目标缺口|目标|缺口|已计收收入|收入|商业完成率|完成率|达成率|"
+        r"从高到低|从低到高|升序|降序|排序|排列|排名|逐一|比较|对比|分别|列出|"
+        r"请问|查询|查看|是多少|多少|怎样|如何|[按的请及与和是、，,？?。\s]",
+        "",
+        question,
+    )
+    return not residual
+
+
+def validate_result(question, schema, cols, rows, tables, referenced_units, year):
     normalized = [metric_name(c) for c in cols]
     validate_goal_metrics(normalized, rows, tables)
+    by_unit = bool(
+        re.search(r"(?:各个?|所有|全部|每个|不同|按|逐个)(?:经营)?单元", question)
+    )
+    combined = company_attainment(question) or re.search(
+        r"(?:所有|全体|各个?|全部)(?:经营)?单元(?:汇总后|加总后|合起来)|(?:多少个|几个|多少家)(?:经营)?单元|单元(?:个数|数量)",
+        question,
+    )
+    if by_unit and not combined and "经营单元" not in normalized:
+        raise ValueError("问题要求按经营单元列示，请在结果中返回经营单元及所问指标。")
     if (
         annual_source_sql(schema)
-        and re.search(r"(?:各个?|所有|每个|按|逐个)(?:经营)?单元", question)
+        and by_unit
+        and not combined
         and re.search("完成率|达成率", question)
-        and not company_attainment(question)
+        and len(set(re.findall(YEAR_PATTERN, question))) <= 1
         and not re.search(
-            "商解|保底|产品|月|季度|半年|同比|环比|跨年|逐年|历年|覆盖", question
+            "商解|保底|产品|月|季度|半年|同比|环比|跨年|逐年|历年|每年|按年|近.{1,3}年|覆盖",
+            question,
         )
     ):
         required = {
@@ -620,6 +647,38 @@ def validate_result(question, schema, cols, rows, tables, referenced_units):
             set(units)
         ) != len(rows):
             raise ValueError("请按经营单元汇总，每个单元只返回一行。")
+        annual = annual_source_sql(schema)
+        with database(readonly=True) as db:
+            reference = {
+                r[0]: (r[1], r[2])
+                for r in db.execute(
+                    f"SELECT business_unit,commercial_target,recognized_revenue FROM ({annual}) WHERE fiscal_year=?",
+                    (year,),
+                )
+            }
+        if set(units) - reference.keys():
+            raise ValueError(
+                "结果包含所选年度台账中不存在的经营单元，请按真实单元重新查询。"
+            )
+        if full_unit_comparison(question):
+            if set(units) != reference.keys():
+                raise ValueError("结果缺少所选年度的经营单元，请返回全部单元。")
+            target = normalized.index("商业目标_万元")
+            revenue = normalized.index("已计收收入_万元")
+            for unit, row in zip(units, rows):
+                for value, expected in zip(
+                    (row[target], row[revenue]), reference[unit]
+                ):
+                    if value == expected:
+                        continue
+                    if not (
+                        isinstance(value, (int, float))
+                        and isinstance(expected, (int, float))
+                        and isclose(value, expected, rel_tol=0, abs_tol=0.011)
+                    ):
+                        raise ValueError(
+                            "单元的收入或目标与年度台账不符，请按同一年度和单元汇总。"
+                        )
     if (
         rows
         and re.search(

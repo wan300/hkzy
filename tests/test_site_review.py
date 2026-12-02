@@ -92,13 +92,24 @@ class SiteReview(unittest.TestCase):
         with (
             patch(
                 "backend.chat.models.active",
-                return_value=("fixture", ("base", "model", "key")),
+                side_effect=AssertionError("固定年度汇总无需加载在线密钥"),
             ),
             patch.object(models, "completion", new_callable=AsyncMock) as gateway,
         ):
             for year in (2025, 2026):
+                with database() as db:
+                    db.execute(
+                        "INSERT INTO qa_examples VALUES(?,?,?,?,?)",
+                        (
+                            f"请给我{year}年全公司商业目标与完成率",
+                            "SELECT SUM(recognized_revenue) FROM report_units",
+                            "仅汇总收入",
+                            '["report_units"]',
+                            year,
+                        ),
+                    )
                 response = self.ask(
-                    f"{year}年全公司商业目标与完成率", sources=["report_units"]
+                    f"请给我{year}年全公司商业目标与完成率", sources=["report_units"]
                 )
                 sid = json.loads(response.strip().splitlines()[-1][6:])["session_id"]
                 answer = self.client.get("/api/sessions/" + sid).json()["turns"][0][

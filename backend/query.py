@@ -184,7 +184,8 @@ def summarize(columns, rows):
             {
                 "column": col,
                 "total": float(total),
-                "additive": not is_percentage(col) and not re.search("平均|均值|均额|笔均", col),
+                "additive": not is_percentage(col)
+                and not re.search("平均|均值|均额|笔均", col),
                 "mean": float(total / len(values)),
                 "min": low,
                 "max": high,

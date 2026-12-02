@@ -5,14 +5,16 @@ import hashlib
 import re
 import sqlite3
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from typing import Annotated
 
+from anyio import CancelScope
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
 from . import models
+from .access import current
 from .analysis_plan import (
     LocalPlanLimit,
     aggregation_requested,
@@ -20,13 +22,12 @@ from .analysis_plan import (
     extended_plan,
     validate_result,
 )
+from .capacity import reserve_capacity
+from .db import database, dumps, uid
 from .model_analysis import online_plan
 from .planner import MissingSource, Plan, local_plan
-from .query import execute
-from .access import current
-from .capacity import reserve_capacity
-from .db import database, uid
 from .platform import get_session
+from .query import execute
 
 
 class Ask(BaseModel):
@@ -51,6 +52,8 @@ class QuestionRun:
     owner: str
     attempt: str | None
     executing: bool = True
+    worker: asyncio.Task | None = None
+    stop_message: str = ""
 
     @property
     def key(self):
@@ -118,10 +121,45 @@ class QuestionRun:
             ).rowcount
 
     async def heartbeat(self):
+        next_renewal = time.monotonic() + LEASE_SECONDS / 3
         while True:
-            await asyncio.sleep(LEASE_SECONDS / 3)
-            if not await asyncio.to_thread(self.renew):
+            await asyncio.sleep(1)
+            if self.worker and self.worker.done():
                 return
+            try:
+                if await asyncio.to_thread(self.result):
+                    return
+            except HTTPException as exc:
+                self.stop_message = exc.detail
+                if self.worker:
+                    self.worker.cancel()
+                return
+            if time.monotonic() >= next_renewal:
+                await asyncio.to_thread(self.renew)
+                next_renewal = time.monotonic() + LEASE_SECONDS / 3
+
+    async def stream(self, events):
+        # The producer has a bounded number of progress messages per question.
+        # Its lifetime is the logical request, including when the HTTP reader leaves.
+        queue = asyncio.Queue()
+
+        async def produce():
+            try:
+                if not self.stop_message:
+                    async for item in events:
+                        queue.put_nowait(item)
+            except asyncio.CancelledError:
+                if not self.stop_message:
+                    raise
+            finally:
+                if self.stop_message:
+                    queue.put_nowait(event("error", {"message": self.stop_message}))
+                queue.put_nowait(None)
+
+        self.worker = asyncio.create_task(produce())
+        while (item := await queue.get()) is not None:
+            yield item
+        await self.worker
 
     def release(self):
         with database() as db:
@@ -139,18 +177,30 @@ async def question_run(req: Ask):
         yield run
         return
     heartbeat = None
-    try:
-        with contextmanager(reserve_capacity)():
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(contextmanager(reserve_capacity)())
             if req.request_id:
                 heartbeat = asyncio.create_task(run.heartbeat())
             yield run
-    finally:
-        if heartbeat:
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
-        if req.request_id:
-            await asyncio.to_thread(run.release)
+        finally:
+            # Starlette cancels the response reader on disconnect. Keep ownership
+            # and capacity until the producer commits, fails, or is explicitly stopped.
+            with CancelScope(shield=True):
+                try:
+                    if run.worker:
+                        await asyncio.shield(run.worker)
+                finally:
+                    if heartbeat:
+                        heartbeat.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await heartbeat
+                    if req.request_id:
+                        await asyncio.to_thread(run.release)
+
+
+def event(name, data):
+    return "event: " + name + "\ndata: " + dumps(data) + "\n\n"
 
 
 @dataclass
@@ -268,7 +318,16 @@ async def plan_query(
                 execution["query_ms"] += round(
                     (time.perf_counter() - started_query) * 1000
                 )
-            validate_result(effective, schema, cols, rows, tables, referenced_units)
+            await asyncio.to_thread(
+                validate_result,
+                effective,
+                schema,
+                cols,
+                rows,
+                tables,
+                referenced_units,
+                interpreted_year,
+            )
             if call is not None:
                 call["status"] = "ok"
             yield QueryResult(plan, sql, cols, rows, tables, fixed is not None)
