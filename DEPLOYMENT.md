@@ -75,8 +75,11 @@ tar -tzf "$backup"
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y git curl ca-certificates xz-utils nginx python3.12 python3.12-venv
+sudo apt-get install -y git curl ca-certificates xz-utils iproute2 nginx python3.12 python3.12-venv
+sudo ss -ltnp '( sport = :8000 or sport = :8080 or sport = :443 )'
 ```
+
+首次部署前确认 API 的 8000、本机 HTTP 的 8080，以及启用 HTTPS 时的 443 可用。若更换 API 端口，需同步修改 systemd 的 `--port`、API 健康探针和 Nginx 的 `proxy_pass` 地址。更换外部监听端口后按实际地址签发访问链接。
 
 以下在 x86-64 或 ARM64 主机上安装 Node.js 22 的官方 Linux 构建，并校验 SHA-256。
 
