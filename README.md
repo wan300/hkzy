@@ -5,6 +5,7 @@
 在项目根目录执行 `sh start.sh`，然后打开终端输出的一次性演示链接。首次打开后，同一浏览器可直接访问 [AI问数](http://127.0.0.1:8080/ai-qa)。Linux Docker Compose 会启动独立的 React 前端和 Python 后端，并自动初始化两年的销售经营演示数据。默认问数引擎可离线运行。已有部署可执行 `docker compose exec -T api python -m backend.access` 获取新链接。
 
 - [运行、部署、模型接入与演示步骤](docs/运行与部署.md)
+- [Linux 正式部署（Docker Compose 与裸机部署）](DEPLOYMENT.md)
 - [54 项功能与 16 项原型缺陷验收对照](docs/需求验收对照.md)
 
 ## 原始任务说明
